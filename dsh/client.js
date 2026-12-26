@@ -120,7 +120,7 @@ window.__ModuleLoader__.load({
         h(ResultGroup, { title: '新增', rows: result.added, tone: 'add', tag: 'ADD', key: 'g-add' }),
         h(ResultGroup, { title: '保留', rows: result.kept, tone: 'keep', tag: 'KEEP', key: 'g-keep' }),
         h(ResultGroup, { title: '移除', rows: result.removed, tone: 'remove', tag: 'REMOVE', key: 'g-remove' }),
-        h(ResultGroup, { title: '服务端拒绝', rows: result.unavailable, tone: 'skip', tag: 'SKIP', key: 'g-skip' }),
+        h(ResultGroup, { title: '本次未通过探测', rows: result.unavailable, tone: 'skip', tag: 'SKIP', key: 'g-skip' }),
         extraGroups,
         h(ResultGroup, { title: '未纳入', rows: result.skipped, tone: 'skip', tag: 'SKIP', key: 'g-skipped' }),
       ]
@@ -140,6 +140,10 @@ window.__ModuleLoader__.load({
       var setError = eb[1]
 
       var timerRef = React.useRef(null)
+      var pending = React.useRef(false)
+      var active = React.useRef(false)
+      var startingState = React.useState(false)
+      var marker = { 'X-DSH-Plugin': 'dsh-opencode-models', Accept: 'application/json' }
 
       var stopPolling = React.useCallback(function () {
         if (timerRef.current) {
@@ -149,21 +153,30 @@ window.__ModuleLoader__.load({
       }, [])
 
       var fetchStatus = React.useCallback(async function () {
+        if (pending.current) return
+        pending.current = true
         try {
-          var response = await fetch(STATUS_URL, { headers: { Accept: 'application/json' } })
+          var response = await fetch(STATUS_URL, { headers: marker, signal: AbortSignal.timeout(9000) })
+          if (!response.ok) throw new Error()
           var next = await response.json()
+          if (!active.current) return
+          setError('')
           setSnapshot(next)
           if (!isRunning(next.phase)) stopPolling()
         } catch (e) {
           stopPolling()
-          setError('状态查询失败：' + String(e && e.message ? e.message : e))
-        }
+          if (active.current) {
+            setSnapshot(null)
+            setError('状态查询失败，请检查 DSH 连接后重新读取。')
+          }
+        } finally { pending.current = false }
       }, [stopPolling])
 
       // Mount: restore the live/last snapshot; unmount: always stop polling.
       React.useEffect(function () {
+        active.current = true
         fetchStatus()
-        return stopPolling
+        return function () { active.current = false; stopPolling() }
       }, [fetchStatus, stopPolling])
 
       // Poll while a run is in flight.
@@ -174,10 +187,12 @@ window.__ModuleLoader__.load({
       }, [running, fetchStatus, stopPolling])
 
       function startRefresh() {
-        if (running || timerRef.current) return
+        if (running || timerRef.current || pending.current || startingState[0]) return
+        startingState[1](true)
         setError('')
-        fetch(REFRESH_URL, { method: 'POST' })
+        fetch(REFRESH_URL, { method: 'POST', headers: marker, signal: AbortSignal.timeout(9000) })
           .then(function (response) {
+            if (response.status === 409) return fetchStatus()
             if (!response.ok) {
               return response.json().then(function (body) {
                 throw new Error(body.error || String(response.status))
@@ -186,8 +201,8 @@ window.__ModuleLoader__.load({
             return fetchStatus()
           })
           .catch(function (e) {
-            setError(String(e && e.message ? e.message : e))
-          })
+            setError('无法启动同步，请从本机重新打开设置页。')
+          }).finally(function () { startingState[1](false) })
       }
 
       var phase = snapshot ? snapshot.phase : null
@@ -202,16 +217,14 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'dsh-om-scope' },
         h('style', null, CSS),
         h('div', { className: 'dsh-om-intro' },
-          '从 OpenCode Go 服务端拉取当前全部模型（GET /models），逐个实测可用性与视觉能力后，' +
-            '把可用模型写回 llm-pi-ai 的 opencode-go 模型列表。已有条目的名称与容量保留；' +
-            '服务端明确拒绝（400/401）或需要数据政策 opt-in 的模型不会进入列表。' +
-            'dsh 内置的「获取可用模型」按钮读取的是打包在 pi-ai 里的静态快照，不含服务端新增模型——本页用于补齐。'),
+          '点击后将向已配置的服务发送简短文本和测试图片，可能消耗额度。不会发送对话内容。' +
+          '同步会补充可用模型并保留已有条目。暂时不可用的模型可在服务恢复后重试。'),
         h('div', { className: 'dsh-om-row' },
           h('button', {
             className: 'dsh-om-btn',
-            disabled: running,
-            onClick: startRefresh,
-          }, BUTTON_LABEL),
+            disabled: running || startingState[0] || (!snapshot && !error),
+            onClick: !snapshot && error ? fetchStatus : startRefresh,
+          }, !snapshot && error ? '重新读取状态' : startingState[0] ? '正在启动…' : BUTTON_LABEL),
           running
             ? h('span', { className: 'dsh-om-busy' },
                 h('span', { className: 'dsh-om-spinner' }),
@@ -225,7 +238,7 @@ window.__ModuleLoader__.load({
         snapshot && phase === 'error'
           ? h('div', { className: 'dsh-om-err' }, '刷新失败：' + (snapshot.error || '未知错误'))
           : null,
-        !snapshot
+        !snapshot && !error
           ? h('div', { className: 'dsh-om-tips' }, '正在读取同步状态…')
           : null,
       )

@@ -6,3 +6,4 @@ lib/
 
 *.bak*
 .verify/
+.dsh-packages/

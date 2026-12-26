@@ -18,16 +18,46 @@
 //   5. writes the merged catalog back with settings.mutate, preserving the
 //      name/contextWindow/maxTokens of surviving hand-maintained entries.
 //
-// Safety: dsh settings.yaml is the only thing that decides what a route
-// serves, so a run never wipes the list on doubt. Individual 4xx probes drop
-// that model (the server explicitly rejected it); 5xx keeps the model (a
-// transient gateway fault should not delete a catalog entry); if MORE THAN
-// HALF of the probes fail outright (network-level), the whole run aborts
-// without touching settings at all.
+// Sync adds verified models. Partial catalogs never authorize deleting user settings.
 //
 // Zero dependencies (node builtins only). Loaded via cordis.patch.yml.
 // The browser half is dsh/client.js (lazy-CJS ModuleLoader protocol).
+import { fromPanel } from './panel.js'
 
+class Notice extends Error {}
+
+const validId = (id) => typeof id === 'string' &&
+  /^[a-z0-9][a-z0-9._:+/@-]{0,159}$/i.test(id) &&
+  !['constructor', 'prototype', '__proto__'].includes(id)
+
+function validateEndpoint(raw) {
+  let url
+  try { url = new URL(raw) } catch {}
+  if (!url || url.username || url.password || url.search || url.hash ||
+      (url.protocol !== 'https:' &&
+       !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
+    throw new Notice('请配置 HTTPS 服务地址或本机回环地址，地址中不要携带凭据或查询参数。')
+  }
+  return url.href.replace(/\/+$/, '')
+}
+
+async function limitedText(res, limit) {
+  if (!res.body) return ''
+  const chunks = []
+  let size = 0
+  for await (const part of res.body) {
+    size += part.byteLength
+    if (size > limit) throw new Notice('服务响应过大，已停止同步。')
+    chunks.push(part)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+function safeHeaders(headers) {
+  return Object.fromEntries(Object.entries(headers ?? {}).filter(([k, v]) =>
+    /^[a-z0-9-]+$/i.test(k) && !/^(authorization|proxy-authorization|cookie|host|content-length|transfer-encoding|x-api-key|connection)$/i.test(k) &&
+    typeof v === 'string' && !/[\r\n]/.test(v)))
+}
 export const name = 'dsh-opencode-models'
 export const inject = ['settings', 'credentials']
 
@@ -44,11 +74,6 @@ const NS = 'llm-pi-ai'
 // miss the section (false "no route") and make discoverModels throw
 // NO_DISCOVERY — which would put back the all-or-nothing failure of issue #1.
 // Resolve it from the live entries instead, and only fall back to the constant.
-
-// The wire protocol every probe in this file speaks (POST {baseURL}/chat/completions).
-// Named only in the repair hint for a route that declares no `api` — the plugin
-// never writes it into settings; see step 6 for why that is the user's call.
-const PROBE_API = 'openai-completions'
 
 /** 1x1 transparent PNG used for the vision probe. */
 const PING_PNG =
@@ -84,9 +109,7 @@ const PROTO_SUFFIX = {
  * name `api`: that switches provider construction from the catalog provider —
  * which injects the gateway's per-conversation `x-opencode-session` header — to
  * the raw protocol implementation, and every chat request then fails. The
- * gateway's own config proves the minimal shape: this profile's entire
- * llm-pi-ai config is one `apiKeyEnv` line and chat works, because baseURL,
- * protocol and the session header all come from the installed catalog.
+ * installed catalog supplies the base URL, protocol and session header.
  */
 const PROVIDER_DEFAULTS = {
   'opencode-go': {
@@ -114,18 +137,7 @@ const PROVIDER_DEFAULTS = {
  * `400 {"model":"<id>"}` with no explanation at all, after ~30 s of upstream
  * work. That is not a request-shape bug, so nothing in the body hints at it.
  *
- * Measured 2026-10-27 against this gateway (deepseek-v4.1-flash, 1,000,000
- * window; payload = 48 real screenshots ≈ 19.7 MB base64 + 1,018,292 chars of
- * text ≈ 800 k real prompt tokens; 367 tools):
- *
- *   max_tokens  131072 → 200        150000 → 200        170000 → 200
- *   max_tokens  200000 → 200        230000 → 400        262144 → 400
- *   max_tokens  300000 → 400        327057 → 400  ← the value dsh picked itself
- *
- * So the last fifth of the window is the boundary that kept every measured case
- * alive while still leaving an enormous budget (200 k tokens ≈ 800 KB of text).
- * Capping only happens when the catalog figure would eat MORE than that share,
- * so models that are already conservative are never rewritten.
+ * Keep the output reserve conservative on large image-heavy requests.
  */
 const OUTPUT_BUDGET_DIVISOR = 5
 
@@ -159,7 +171,7 @@ function displayName(id) {
     .split('-')
     .map((seg) => {
       const lower = seg.toLowerCase()
-      if (FRIENDLY[lower]) return FRIENDLY[lower]
+      if (Object.hasOwn(FRIENDLY, lower)) return FRIENDLY[lower]
       if (/^[0-9]/.test(seg)) return seg
       return seg.charAt(0).toUpperCase() + seg.slice(1)
     })
@@ -175,7 +187,10 @@ async function mapLimit(items, limit, fn) {
       results[index] = await fn(items[index], index)
     }
   }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, () => worker()))
+  // Drain workers on cancellation so no late probe can touch the next run.
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, () => worker())
+  const failed = (await Promise.allSettled(workers)).find(row => row.status === 'rejected')
+  if (failed) throw failed.reason
   return results
 }
 
@@ -183,8 +198,9 @@ async function fetchWithRetry(url, init, tries, timeoutMs) {
   let lastError
   for (let attempt = 1; attempt <= tries; attempt++) {
     try {
-      return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+      return await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)]) })
     } catch (error) {
+      if (init.signal.aborted) throw init.signal.reason
       lastError = error
       if (attempt < tries) await new Promise((resolve) => setTimeout(resolve, 800 * attempt))
     }
@@ -194,8 +210,12 @@ async function fetchWithRetry(url, init, tries, timeoutMs) {
 
 export function apply(ctx, config = {}) {
   const provider = String(config.provider || 'opencode-go')
-  const concurrency = Math.max(1, Math.min(12, Number(config.concurrency) || 6))
-  const timeoutMs = Math.max(5000, Math.min(60000, Number(config.timeoutMs) || 25000))
+  if (!validId(provider) || /[/@:+]/.test(provider)) throw new Notice('模型路由名无效。')
+  const concurrency = Math.floor(Math.max(1, Math.min(8, Number(config.concurrency) || 3)))
+  const timeoutMs = Math.round(Math.max(5000, Math.min(60000, Number(config.timeoutMs) || 25000)))
+  const lifetime = new AbortController()
+  ctx.effect?.(() => () => lifetime.abort(), 'opencode-models: cancel pending probes')
+  let signal
 
   // One refresh run at a time; survives plugin-fiber restarts of the module
   // scope as in-memory state only (the result is also visible from settings).
@@ -221,6 +241,7 @@ export function apply(ctx, config = {}) {
     const response = await fetchWithRetry(
       url,
       {
+        signal,
         headers: {
           ...(extraHeaders || {}),
           Authorization: 'Bearer ' + apiKey,
@@ -230,27 +251,14 @@ export function apply(ctx, config = {}) {
       3,
       timeoutMs,
     )
-    // Read the body once, as text: a refusal body carries the reason, and a
-    // gateway that answers 200 with an HTML error page would otherwise surface
-    // as an opaque JSON parse error.
-    const text = await response.text().catch(() => '')
     if (!response.ok) {
-      const snippet = text.trim().slice(0, 200)
-      throw new Error(
-        `GET ${url} 返回 ${response.status}${snippet ? '：' + snippet : ''}\n` +
-          `请检查该路由的 baseURL 是否正确、apiKeyEnv 指向的凭据是否有效。`,
-      )
+      await response.body?.cancel().catch(() => {})
+      throw new Notice(`模型列表请求失败（HTTP ${response.status}），请检查服务地址、授权与额度。`)
     }
+    const text = await limitedText(response, 2 * 1024 * 1024)
     let body
-    try {
-      body = JSON.parse(text)
-    } catch {
-      throw new Error(
-        `GET ${url} 返回的不是 JSON（前 200 字符）：${text.trim().slice(0, 200)}`,
-      )
-    }
-    // OpenAI-compatible servers answer { data: [...] }; some aggregators use
-    // { models: [...] } instead. Accept both, plus a bare array.
+    try { body = JSON.parse(text) }
+    catch { throw new Notice('服务未返回有效的 JSON 模型列表。') }
     const container = Array.isArray(body)
       ? body
       : Array.isArray(body?.data)
@@ -258,19 +266,18 @@ export function apply(ctx, config = {}) {
         : Array.isArray(body?.models)
           ? body.models
           : undefined
-    if (container === undefined) {
-      const shape = body && typeof body === 'object' ? Object.keys(body).slice(0, 8).join(', ') : typeof body
-      throw new Error(
-        `GET ${url} 的响应里找不到模型数组（期望 data / models / 顶层数组，实际字段：${shape}）`,
-      )
-    }
+    if (!container) throw new Notice('模型列表格式不受支持，请确认服务地址。')
     const seen = new Set()
     const listed = []
     for (const row of container) {
       const id = typeof row === 'string' ? row : row && row.id
-      if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
+      if (!validId(id) || seen.has(id)) continue
+      if ((apiKey.length >= 6 && id.includes(apiKey)) || id === apiKey || Object.values(extraHeaders).some((v) => v.length >= 8 && id.includes(v))) {
+        throw new Notice('模型列表含敏感信息，已停止同步。')
+      }
+      if (seen.size >= 128) throw new Notice('模型列表超过 128 个，已停止批量探测，避免意外消耗。')
       seen.add(id)
-      listed.push({ id, raw: typeof row === 'object' && row ? row : {} })
+      listed.push({ id })
     }
     return listed
   }
@@ -336,6 +343,7 @@ export function apply(ctx, config = {}) {
   /** Whether a failure means "this endpoint isn't this model's protocol" rather than a verdict about the model. */
   function isWrongProtocol(probe) {
     if (probe.status === 404 || probe.status === 405) return true
+    if (probe.status !== 400) return false
     return /ModelProtocolUnsupported|does not support this protocol/i.test(String(probe.snippet || ''))
   }
 
@@ -347,6 +355,7 @@ export function apply(ctx, config = {}) {
       const response = await fetchWithRetry(
         baseURL.replace(/\/+$/, '') + protocol.path,
         {
+          signal,
           method: 'POST',
           headers: {
             ...(extraHeaders || {}),
@@ -355,22 +364,27 @@ export function apply(ctx, config = {}) {
           },
           body,
         },
-        3,
+        1, // Do not replay possibly billable POSTs.
         timeoutMs,
       )
-      if (response.ok) return { status: response.status, kind: 'ok', protocol: protocol.id }
+      if (response.ok) {
+        const data = JSON.parse(await limitedText(response, 256 * 1024))
+        const valid = !data?.error && (protocol.id === 'openai-completions' ? Array.isArray(data?.choices) && data.choices.length > 0
+          : protocol.id === 'openai-responses' ? Array.isArray(data?.output) : Array.isArray(data?.content))
+        return { status: response.status, kind: valid ? 'ok' : 'unknown', protocol: protocol.id }
+      }
       let snippet = ''
       try {
-        snippet = (await response.text()).slice(0, 300)
+        snippet = (await limitedText(response, 16384)).slice(0, 300)
       } catch {
         /* body unreadable; status is enough */
       }
       return { status: response.status, kind: 'http', snippet, protocol: protocol.id }
     } catch (error) {
+      signal.throwIfAborted()
       return {
         status: 0,
         kind: 'network',
-        message: String(error && error.message ? error.message : error),
         protocol: protocol.id,
       }
     }
@@ -434,26 +448,14 @@ export function apply(ctx, config = {}) {
    * @returns the namespace to read and to pass to discoverModels.
    */
   function settingsNamespace(rows) {
-    if (!Array.isArray(rows)) return NS
-    const exact = rows.find((row) => row && row.ns === NS)
-    if (exact) return NS
-    // Otherwise recognise the adapter's section by what this plugin actually
-    // needs from it: a providers dict that carries the target route. That is
-    // precise enough that another plugin declaring an unrelated `providers`
-    // field cannot be mistaken for it.
-    const carriesRoute = rows.find((row) => {
-      const providers = row && row.value && row.value.providers
-      return providers && typeof providers === 'object' && provider in providers
-    })
-    if (carriesRoute) return carriesRoute.ns
-    const shaped = rows.find((row) => {
-      const value = row && row.value
-      return value && typeof value === 'object' && 'providers' in value
-    })
-    return shaped ? shaped.ns : NS
+    if (rows?.some((row) => row?.ns === NS)) return NS
+    const matches = rows?.filter((row) => typeof row?.ns === 'string' &&
+      /(?:^|[/.:])(?:dsh-)?llm-pi-ai$/.test(row.ns))
+    return matches?.length === 1 ? matches[0].ns : NS
   }
 
   async function run() {
+    signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(180000)])
     state.startedAt = Date.now()
     state.finishedAt = null
     state.result = null
@@ -474,46 +476,22 @@ export function apply(ctx, config = {}) {
       // forward- and backward-compatible. It is also the path the settings
       // service itself uses internally, and what dsh's own session-controller
       // uses to read another plugin's config.
-      const described = ctx.settings.describe?.()
+      const described = ctx.settings.describe?.({ redactSecrets: true })
       const ns = settingsNamespace(described)
-      const section = described?.find((row) => row.ns === ns)?.value
-      // Three distinct faults used to share one sentence ("没有 X 路由（或缺少
-      // baseURL）"), so the message could not tell you which one you had — and
-      // it never told you which routes DO exist, which is the first thing you
-      // need. Keep them apart.
+      const descriptor = described?.find((row) => row.ns === ns)
+      const revision = descriptor?.revision
+      const section = structuredClone(descriptor?.value)
+      const initial = JSON.stringify(section?.providers)
       if (section === undefined) {
-        throw new Error(
-          `读不到 llm-pi-ai 的配置节（settings.describe() 里没有它的命名空间）。\n` +
-            `这通常意味着 llm-pi-ai 适配器没有加载：检查它是否在当前 profile 里启用。`,
-        )
+        throw new Notice('未找到 llm-pi-ai 配置，请先在当前配置中启用模型适配器。')
       }
-      const routes = Object.keys(section.providers ?? {})
-      let route = section.providers?.[provider]
+      let route = Object.hasOwn(section.providers ?? {}, provider) ? section.providers[provider] : undefined
       let createdRoute = false
       if (route === undefined) {
-        // The route does not exist. dsh can serve a catalog-backed provider from
-        // just a credential reference, so a new user has nothing to copy from —
-        // and being told "go write baseURL + apiKeyEnv yourself" is exactly the
-        // friction this plugin exists to remove. Create it from the shipped
-        // defaults, and only for a provider we actually know.
-        const template = PROVIDER_DEFAULTS[provider]
-        if (template === undefined) {
-          throw new Error(
-            `llm-pi-ai 里没有 "${provider}" 这个路由，插件也不认识这个 provider，无法自动创建。\n` +
-              `现有路由：${routes.length > 0 ? routes.join('、') : '（一个都没有）'}\n` +
-              `修法：在 llm-pi-ai.providers 下新增 "${provider}"（至少要有 baseURL 与 apiKeyEnv），` +
-              `或把本插件的 provider 配置改成上面已有的路由名。`,
-          )
-        }
-        // Write ONLY the two config fields. `probedHeaders` is a plugin-internal
-        // default for its own requests; writing it would pin a fixed session id
-        // into the user's config, replacing the per-conversation id chat uses.
-        const written = { baseURL: template.baseURL, apiKeyEnv: template.apiKeyEnv }
-        setStatus('listing', `自动创建路由 ${provider}…`)
-        await ctx.settings.mutate(ns, [
-          { op: 'set', path: ['providers', provider], value: written },
-        ])
-        route = { ...written }
+        const template = Object.hasOwn(PROVIDER_DEFAULTS, provider) ? PROVIDER_DEFAULTS[provider] : undefined
+        if (!template) throw new Notice('请在 llm-pi-ai 中配置目标路由、服务地址和凭据引用。')
+        // Defer creation until probes and validation have all succeeded.
+        route = { baseURL: template.baseURL, apiKeyEnv: template.apiKeyEnv }
         createdRoute = true
       }
       // A route may omit baseURL: a catalog-backed provider takes its baseUrl
@@ -521,15 +499,10 @@ export function apply(ctx, config = {}) {
       // this profile, whose whole llm-pi-ai config is one `apiKeyEnv` line while
       // chat works. The plugin builds its own URLs, so it resolves the same
       // value locally instead of demanding config that dsh does not.
-      const defaults = PROVIDER_DEFAULTS[provider] ?? {}
-      const baseURL = (typeof route.baseURL === 'string' && route.baseURL.length > 0)
-        ? route.baseURL
-        : defaults.baseURL
-      if (typeof baseURL !== 'string' || baseURL.length === 0) {
-        throw new Error(
-          `路由 "${provider}" 缺少 baseURL，插件也不知道这个 provider 的默认端点。\n` +
-            `修法：在 llm-pi-ai.providers.${provider}.baseURL 配置它。`,
-        )
+      const defaults = Object.hasOwn(PROVIDER_DEFAULTS, provider) ? PROVIDER_DEFAULTS[provider] : {}
+      const baseURL = validateEndpoint(route.baseURL || defaults.baseURL)
+      if (!route.apiKeyEnv && defaults.baseURL && new URL(baseURL).origin !== new URL(defaults.baseURL).origin) {
+        throw new Notice('自定义服务地址需要明确设置 apiKeyEnv，请核对服务地址及凭据引用。')
       }
       const keyEnv = route.apiKeyEnv ? String(route.apiKeyEnv) : (defaults.apiKeyEnv ?? null)
       let apiKey = null
@@ -537,13 +510,12 @@ export function apply(ctx, config = {}) {
         const resolved = await ctx.credentials.resolve(keyEnv)
         apiKey = resolved?.value || null
       }
-      if (!apiKey) {
-        throw new Error(
-          `凭据 ${keyEnv || '(未配置 apiKeyEnv)'} 不可用。\n` +
-            `修法：在 dsh 的设置里为该凭据填入 API key，或在路由里把 apiKeyEnv 指向已有的凭据名。`,
-        )
+      if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Notice('请先在 DSH 设置中配置目标路由的 API 凭据。')
+      const currentModels = route.models ?? []
+      if (!Array.isArray(currentModels) || currentModels.some(m => !m || typeof m.id !== 'string') ||
+          new Set(currentModels.map(m => m.id)).size !== currentModels.length) {
+        throw new Notice('现有模型列表含无效或重复条目，请先在设置中核对。')
       }
-      const currentModels = Array.isArray(route.models) ? route.models : []
       const byId = new Map()
       for (const entry of currentModels) {
         if (entry && typeof entry.id === 'string') byId.set(entry.id, entry)
@@ -553,19 +525,17 @@ export function apply(ctx, config = {}) {
       // applies them to chat calls. Gaps are filled from the shipped defaults,
       // so a minimal route (the `apiKeyEnv`-only shape dsh itself accepts) is
       // still probeable.
-      const routeHeaders = {
-        ...(route.headers && typeof route.headers === 'object' ? route.headers : {}),
-      }
-      for (const [name, value] of Object.entries(PROVIDER_DEFAULTS[provider]?.probedHeaders ?? {})) {
+      const routeHeaders = safeHeaders(route.headers)
+      for (const [name, value] of Object.entries(defaults.probedHeaders ?? {})) {
         const present = Object.keys(routeHeaders).some((key) => key.toLowerCase() === name.toLowerCase())
         if (!present) routeHeaders[name] = value
       }
 
       // 2. Server listing.
-      setStatus('listing', '拉取 ' + baseURL + '/models…')
+      setStatus('listing', '拉取模型列表…')
       const listed = await listModels(baseURL, apiKey, routeHeaders)
       if (listed.length === 0) {
-        throw new Error('服务端 /models 返回空列表')
+        throw new Notice('模型列表为空，未更改配置。')
       }
 
       // 3. Probe availability, then vision for the available ones.
@@ -573,13 +543,14 @@ export function apply(ctx, config = {}) {
       setStatus('probing', `可用性探测 0/${listed.length}`)
       let doneCount = 0
       const availability = await mapLimit(listed, concurrency, async (row) => {
-        const probe = await ping(row.id, apiKey, baseURL, false, routeHeaders)
+        const probe = await ping(row.id, apiKey, baseURL, false, routeHeaders, route.api)
         doneCount++
         setStatus('probing', `可用性探测 ${doneCount}/${listed.length}`)
         return [row.id, probe]
       })
       for (const [id, probe] of availability) {
-        const note = classify(probe)
+        const note = route.api && probe.kind === 'ok' && route.api !== probe.protocol
+          ? 'mismatch' : classify(probe)
         verdict.set(id, {
           available: note === 'available',
           vision: false,
@@ -587,17 +558,16 @@ export function apply(ctx, config = {}) {
           // The protocol that answered, so the vision probe asks the same
           // endpoint instead of re-discovering it.
           protocol: probe.protocol,
-          message: note === 'unknown' && probe.message ? probe.message : probe.snippet,
         })
       }
 
-      const availableIds = availability.filter(([, probe]) => classify(probe) === 'available').map(([id]) => id)
+      const availableIds = availability.filter(([id]) => verdict.get(id).available).map(([id]) => id)
       if (availableIds.length > 0) {
         doneCount = 0
         setStatus('probing', `视觉探测 0/${availableIds.length}`)
         const visions = await mapLimit(availableIds, concurrency, async (id) => {
           const known = verdict.get(id)
-          const probe = await ping(id, apiKey, baseURL, true, routeHeaders, known?.protocol)
+          const probe = await sendOnce(PROTOCOLS.find(p => p.id === known.protocol), id, apiKey, baseURL, true, routeHeaders)
           doneCount++
           setStatus('probing', `视觉探测 ${doneCount}/${availableIds.length}`)
           return [id, probe]
@@ -609,32 +579,12 @@ export function apply(ctx, config = {}) {
       }
 
       // 4. Abort on network-level mass failure — settings stay untouched.
-      const unknownCount = [...verdict.values()].filter((v) => v.note === 'unknown').length
-      if (unknownCount > listed.length / 2) {
-        throw new Error(
-          `网络层面失败过多（${unknownCount}/${listed.length} 无法判定），已放弃写回以保护现有列表`,
-        )
+      const unknownCount = [...verdict.values()].filter((v) => ['unknown', 'flaky'].includes(v.note)).length
+      if (!availableIds.length || unknownCount > listed.length / 2) {
+        throw new Notice('可用模型过少或服务暂时异常。请检查凭据、网络和额度后重试，配置未更改。')
       }
-
-      // 4b. Guard against a systemic cull. Losing most of the CONFIGURED models
-      // that the server still advertises — and losing them all to HTTP
-      // rejections — looks like a systemic fault (expired key, quota, or a
-      // header the gateway newly requires) rather than a real cull. On
-      // 2026-09-08 a missing header made the gateway 400 a subset and the sync
-      // deleted 8 working models. Models the server stopped listing are a
-      // genuine removal and are deliberately not counted here, so "下线模型自动
-      // 移除" keeps working. Rescue by KEEPING them rather than aborting: the
-      // rest of the sync still lands, and nothing is destroyed.
+      // Retain existing settings even if the server returned a partial list.
       const advertised = new Set(listed.map((row) => row.id))
-      const configuredAdvertised = currentModels.filter((model) => model && advertised.has(model.id))
-      const droppedByProbe = configuredAdvertised.filter((model) => {
-        const v = verdict.get(model.id)
-        return v !== undefined && !v.available && v.note !== 'flaky' && v.note !== 'unknown'
-      })
-      const systemicCull = droppedByProbe.length >= 3
-        && droppedByProbe.length * 2 >= configuredAdvertised.length
-      const rescued = new Set(systemicCull ? droppedByProbe.map((model) => model.id) : [])
-
       // 5. Merge: server order, probe-filtered, hand metadata preserved.
       const nextModels = []
       const added = []
@@ -645,25 +595,19 @@ export function apply(ctx, config = {}) {
         const v = verdict.get(row.id) || { available: false, vision: false, note: 'unknown' }
         if (!v.available) {
           const reason =
-            v.note === 'region'
+            v.note === 'mismatch' ? '与当前路由的显式协议不一致' : v.note === 'region'
               ? '地区不可用（403 RegionError）'
               : v.note === 'opt-in'
                 ? '需要数据政策 opt-in（上游要求同意用请求数据训练）'
                 : v.note === 'rejected'
-                  ? '服务端明确拒绝（三个协议都尝试过）'
+                  ? '服务端拒绝请求，请检查授权与模型配置'
                   : v.note === 'flaky'
                     ? '5xx 暂时故障（保留）'
-                    : '无法判定（保留）' + (v.message ? '：' + String(v.message).slice(0, 120) : '')
-          const entry = byId.get(row.id)
-          if (entry && (v.note === 'flaky' || v.note === 'unknown' || rescued.has(row.id))) {
-            // Keep previously configured entries on flaky/unknown — do not
-            // delete a working model because one probe hiccuped. Entries in
-            // `rescued` are kept because the rejection pattern looked systemic
-            // (see 4b) rather than like a real cull.
-            nextModels.push(entry)
+                    : '暂时无法判定'
+          unavailable.push({ id: row.id, reason })
+          if (byId.has(row.id)) {
+            nextModels.push(byId.get(row.id))
             kept.push(row.id)
-          } else {
-            unavailable.push({ id: row.id, reason })
           }
           continue
         }
@@ -680,18 +624,8 @@ export function apply(ctx, config = {}) {
               // here would freeze a wrong number forever, because a later sync
               // preserves every field the entry already sets.
             }
-        // Vision comes from the probe (authoritative for this server).
-        // Only touch the key when the value actually changes: `delete` followed
-        // by an unconditional re-add moves `input` to the end of the object, and
-        // the change check below compares JSON.stringify, which is key-order
-        // sensitive. Re-adding an unchanged value would therefore report a
-        // difference that is not one — a spurious settings write on a sync that
-        // changed nothing, which is exactly what "无变化不写" promises not to do.
-        const desiredInput = v.vision ? ['text', 'image'] : undefined
-        if (JSON.stringify(model.input) !== JSON.stringify(desiredInput)) {
-          if (model.input) delete model.input
-          if (desiredInput) model.input = desiredInput
-        }
+        // Only add a confirmed capability. Preserve manual input and transient failures.
+        if (v.vision && !model.input) model.input = ['text', 'image']
         // Reasoning: the gateway accepts reasoning_effort on every model probed
         // (2026-09, OpenAI-completions wire), and dsh omits the parameter
         // entirely while the selector sits on 'off'. The ladder offers
@@ -707,8 +641,11 @@ export function apply(ctx, config = {}) {
         if (existing) kept.push(row.id)
         else added.push(row.id)
       }
-      for (const [id] of byId) {
-        if (!listed.some((row) => row.id === id)) removed.push(id)
+      for (const [id, entry] of byId) {
+        if (!advertised.has(id)) {
+          nextModels.push(entry)
+          kept.push(id)
+        }
       }
 
       // Repair carried-over reasoningEfforts in place. A config synced by an
@@ -735,7 +672,7 @@ export function apply(ctx, config = {}) {
       // run and gain its ladder then, so config churned twice for one outcome.
       // Hide a rung by OMITTING it; only "off" may hold a null wire value.
       for (const model of nextModels) {
-        if (model.reasoningEfforts === undefined) {
+        if (!byId.has(model.id) && model.reasoningEfforts === undefined) {
           model.reasoningEfforts = { low: 'low', medium: 'medium', high: 'high', max: 'max' }
         }
       }
@@ -772,30 +709,26 @@ export function apply(ctx, config = {}) {
       } catch { catalogIds = null } // unknown: fall back to writing everything
 
       const undescribed = catalogIds !== null && route.api === undefined
-        ? nextModels.filter((model) => !catalogIds.has(model.id))
+        ? nextModels.filter((model) => !byId.has(model.id) && !catalogIds.has(model.id))
         : []
       const writable = undescribed.length > 0
-        ? nextModels.filter((model) => catalogIds.has(model.id))
+        ? nextModels.filter((model) => byId.has(model.id) || catalogIds.has(model.id))
         : nextModels
 
       // Leave the model some headroom instead of letting it fill the window.
       //
       // Catalog-described models normally inherit `maxTokens` from the installed
-      // catalog and nothing here ever touched it — which is how one session hit a
-      // wall: opencode-go documents 384000 for deepseek-v4.1-flash inside a
-      // 1000000 window, so dsh reserved `1000000 − estimate` and filled the window
-      // to the token. See OUTPUT_BUDGET_DIVISOR for the measurements. Only a
-      // figure that would exceed the ceiling is rewritten, so a conservative model
-      // keeps its catalog value and a hand-set smaller value is never raised.
+      // catalog. Add a cap only if the documented maximum exceeds the
+      // reserve and the user has not supplied their own limit.
       for (const model of writable) {
         const spec = catalogSpecs.get(model.id)
         const context = model.contextWindow ?? spec?.contextWindow
         const documented = spec?.maxTokens
         if (typeof context !== 'number' || context <= 0) continue
         if (typeof documented !== 'number' || documented <= 0) continue
-        const ceiling = outputCeiling(context)
+        const ceiling = Math.min(context, outputCeiling(context))
         if (documented <= ceiling) continue
-        if (model.maxTokens === undefined || model.maxTokens > ceiling) {
+        if (model.maxTokens === undefined) {
           model.maxTokens = ceiling
         }
       }
@@ -809,14 +742,7 @@ export function apply(ctx, config = {}) {
       // so a model lands on the route that can serve it.
       const extraGroups = new Map() // routeName → { protocol, models, headers }
       if (undescribed.length > 0) {
-        // The companion route has no catalog provider behind it, so nothing
-        // injects this gateway's session header for chat — it has to be written
-        // into the route. `routeHeaders` is the merged set (the user's own
-        // headers plus the shipped probe default), which is exactly what chat
-        // needs; the earlier `route.headers` here produced an empty object
-        // whenever the main route omitted headers, and those 8 models would then
-        // answer 400 on every chat.
-        const baseHeaders = { ...routeHeaders }
+        const baseHeaders = { ...(defaults.probedHeaders ?? {}) } // Do not duplicate custom credentials.
         for (const model of undescribed) {
           const protocol = verdict.get(model.id)?.protocol
           const suffix = PROTO_SUFFIX[protocol]
@@ -857,7 +783,7 @@ export function apply(ctx, config = {}) {
             const cap = caps.get(model.id)
             if (cap === undefined) continue
             if (model.contextWindow === undefined
-              && typeof cap.contextWindow === 'number' && cap.contextWindow <= DEFAULT_CONTEXT) {
+              && Number.isSafeInteger(cap.contextWindow) && cap.contextWindow > 0 && cap.contextWindow <= DEFAULT_CONTEXT) {
               model.contextWindow = cap.contextWindow
             }
             // Output cap: the model's own documented figure, never larger than
@@ -874,45 +800,14 @@ export function apply(ctx, config = {}) {
         }
       }
 
-      // A companion route that is no longer needed is emptied rather than
-      // deleted: removing a provider entry is a bigger, harder-to-undo action
-      // than leaving it serving nothing.
-      for (const suffix of Object.values(PROTO_SUFFIX)) {
-        const name = `${provider}-${suffix}`
-        if (extraGroups.has(name)) continue
-        if (section.providers?.[name] === undefined) continue
-        const stale = section.providers[name]
-        if (Array.isArray(stale.models) && stale.models.length === 0) continue
-        extraGroups.set(name, { protocol: stale.api, models: [], headers: {}, retire: true })
-      }
 
       const changed = JSON.stringify(currentModels) !== JSON.stringify(writable)
-      if (changed && writable.length === 0) {
-        // Nothing survived; writing an empty list would hand the route back to
-        // the catalog defaults and drop the user's configured models. Refuse —
-        // and name the ACTUAL cause. "every model is catalog-unknown" and
-        // "every probe failed" need opposite fixes, so blaming the wrong one
-        // sends the reader down the wrong path.
-        const nothingProbed = nextModels.length === 0
-        throw new Error(
-          `服务端 ${listed.length} 个模型，没有一个能写入${nothingProbed ? '：全部未通过探测' : ''}。\n` +
-            `写入空列表会把你已配置的模型丢回 catalog 默认值，因此本次未写入。\n` +
-            (nothingProbed
-              ? `常见原因：API key 无效或已过期（401）、订阅/配额失效（403）、baseURL 写错、` +
-                `或网关要求额外请求头（如 x-opencode-session，需在路由的 headers 里配置）。\n` +
-                `结果里的「服务端拒绝」分组列出了每个模型被拒的原因。`
-              : `${undescribed.length} 个可用模型未被 dsh 内置 catalog 收录，而路由 ${provider} 没有声明 wire 协议，` +
-                `dsh 无法为它们定协议。\n` +
-                `修法：在该路由下加一行 api（本插件的探测走 POST {baseURL}/chat/completions，所以通常是 openai-completions）：\n\n` +
-                `  llm-pi-ai:\n    providers:\n      ${provider}:\n        api: ${PROBE_API}\n\n` +
-                `注意：catalog 路由一旦显式声明 api，dsh 会改用协议实现而非 catalog provider 构造该路由，` +
-                `随之不再自动注入 x-opencode-session 请求头。若你的网关要求该头（如 OpenCode Go），请同时在路由里显式配置 headers。`),
-        )
-      }
-      // Everything lands in ONE mutate so a refused companion route cannot leave
+      if (!writable.length && !extraGroups.size) throw new Notice('本次没有可写入的模型，已保留原配置。')
       // the main route half-written.
       const ops = []
-      if (changed) {
+      if (createdRoute) {
+        ops.push({ op: 'set', path: ['providers', provider], value: { ...route, ...(writable.length ? { models: writable } : {}) } })
+      } else if (changed) {
         // A route that declares `api` but omits baseURL is refused by dsh for any
         // undescribed model ("needs a baseURL"). The plugin knows the endpoint,
         // so it completes the route in the same write rather than failing.
@@ -924,19 +819,20 @@ export function apply(ctx, config = {}) {
       const extraReport = []
       for (const [name, group] of extraGroups) {
         // Preserve hand-edited entries by id, exactly like the main route does.
-        const before = Array.isArray(section.providers?.[name]?.models) ? section.providers[name].models : []
-        const beforeById = new Map(before.filter((m) => m && typeof m.id === 'string').map((m) => [m.id, m]))
-        const merged = group.models.map((model) => ({ ...(beforeById.get(model.id) ?? {}), ...model }))
-        const same = JSON.stringify(before) === JSON.stringify(merged)
-        const routeValue = {
-          api: group.protocol,
-          baseURL,
-          apiKeyEnv: keyEnv,
-          ...(Object.keys(group.headers).length > 0 ? { headers: group.headers } : {}),
-          models: merged,
+        const previous = section.providers?.[name]
+        if (previous && (previous.api !== group.protocol || previous.baseURL !== baseURL ||
+            previous.apiKeyEnv !== keyEnv || !Array.isArray(previous.models))) {
+          throw new Notice('扩展路由与已有配置冲突。请先检查同名路由，本次未写入。')
         }
-        if (!same || section.providers?.[name] === undefined) {
-          ops.push({ op: 'set', path: ['providers', name], value: routeValue })
+        const before = previous?.models ?? []
+        const present = new Set(before.map((m) => m.id))
+        const merged = [...before, ...group.models.filter((m) => !present.has(m.id))]
+        if (!previous) {
+          const value = { api: group.protocol, baseURL, apiKeyEnv: keyEnv, models: merged }
+          if (Object.keys(group.headers).length) value.headers = group.headers
+          ops.push({ op: 'set', path: ['providers', name], value })
+        } else if (merged.length !== before.length) {
+          ops.push({ op: 'set', path: ['providers', name, 'models'], value: merged })
         }
         if (group.models.length > 0) {
           extraReport.push({
@@ -948,38 +844,13 @@ export function apply(ctx, config = {}) {
       }
       if (ops.length > 0) {
         setStatus('writing', `写入 settings（主路由 ${writable.length} 个模型${extraReport.length > 0 ? `，另有 ${extraReport.length} 条扩展路由` : ''}）…`)
-        try {
-          await ctx.settings.mutate(ns, ops)
-        } catch (error) {
-          const message = String(error && error.message ? error.message : error)
-          // A route that names no `api` can only serve models the installed
-          // catalog describes: the harness resolves `api ?? catalog entry's api
-          // ?? the one protocol every catalog model agrees on`, and a catalog
-          // spanning several protocols (opencode-go ships anthropic-messages,
-          // openai-completions and openai-responses) has no such shared answer.
-          // So the first time the server serves a model the catalog has not
-          // caught up with, the entire write is refused — issue #1.
-          //
-          // The plugin does not declare that protocol for you. On a catalog
-          // route an explicit `api` switches provider construction away from
-          // the catalog provider, which is what wraps requests in this
-          // gateway's per-conversation `x-opencode-session` header — declaring
-          // it here would fix the sync and silently break every chat request
-          // for a route that relies on that wrapper. It is the user's call, so
-          // this reports the refusal with the exact repair instead.
-          if (!/needs an api/i.test(message)) throw error
-          throw new Error(
-            `${message}\n\n` +
-              `原因：服务端提供了 dsh 内置 catalog 尚未收录的模型，而路由 ${provider} 没有声明 wire 协议，` +
-              `dsh 拒绝写入整份列表。\n` +
-              `修法：在该路由下加一行 api（本插件的探测走 POST {baseURL}/chat/completions，所以通常是 openai-completions）：\n\n` +
-              `  llm-pi-ai:\n    providers:\n      ${provider}:\n        api: ${PROBE_API}\n\n` +
-              `注意：catalog 路由一旦显式声明 api，dsh 会改用协议实现而非 catalog provider 构造该路由，` +
-              `随之不再自动注入 x-opencode-session 请求头。若你的网关要求该头（如 OpenCode Go），` +
-              `请同时在路由里显式配置：\n\n` +
-              `        headers:\n          x-opencode-session: <你的会话标识>\n`,
-          )
+        signal.throwIfAborted()
+        const latest = ctx.settings.describe?.({ redactSecrets: true })?.find((row) => row.ns === ns)?.value
+        if (!latest || JSON.stringify(latest.providers) !== initial) {
+          throw new Notice('探测期间配置已更改，请重新同步。')
         }
+        try { await ctx.settings.mutate(ns, ops, revision) }
+        catch { throw new Notice('写入失败，请检查配置权限和模型协议后重试。') }
       } else {
         setStatus('writing', '无需写入（列表无变化）')
       }
@@ -1031,7 +902,8 @@ export function apply(ctx, config = {}) {
       }
     } catch (error) {
       state.phase = 'error'
-      state.error = String(error && error.message ? error.message : error)
+      state.error = error instanceof Notice ? error.message :
+        signal.aborted ? '同步超时或已停止，请稍后重试。' : '同步失败，请检查服务地址、网络、授权和配置。'
       state.finishedAt = Date.now()
     }
   }
@@ -1042,25 +914,34 @@ export function apply(ctx, config = {}) {
   // a headless profile never waits on webServer.
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], (scope) => {
+      // The web server outlives this plugin. Release each route on a hot disable.
+      const register = route => {
+        const dispose = scope.webServer.register(route)
+        if (typeof dispose === 'function') scope.effect(() => dispose)
+      }
       const json = (res, code, payload) => {
         const body = JSON.stringify(payload)
         res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
         res.end(body)
       }
-      scope.webServer.register({
+      register({
         kind: 'exact',
         path: '/opencode-models/status',
         handler: (req, res) => {
+          if (req.method !== 'GET') return json(res, 405, { error: '请使用 GET 查询。' })
+          if (!fromPanel(req, name, config.allowedOrigin)) return json(res, 403, { error: '请从本机设置页重新打开。' })
           json(res, 200, {
             provider,
             ...state,
           })
         },
       })
-      scope.webServer.register({
+      register({
         kind: 'exact',
         path: '/opencode-models/refresh',
         handler: (req, res) => {
+          if (req.method !== 'POST') return json(res, 405, { error: '请使用 POST 同步。' })
+          if (!fromPanel(req, name, config.allowedOrigin)) return json(res, 403, { error: '请从本机设置页发起同步。' })
           if (running || (state.phase !== 'idle' && state.phase !== 'done' && state.phase !== 'error')) {
             json(res, 409, { started: false, error: '已有一次刷新在进行中' })
             return
@@ -1075,5 +956,5 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  ctx.logger?.info?.(`[dsh-opencode-models] ready: provider=${provider} routes=/opencode-models/{refresh,status}`)
+  ctx.logger?.info?.('[dsh-opencode-models] 模型同步已就绪')
 }
